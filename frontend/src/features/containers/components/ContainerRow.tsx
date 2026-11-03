@@ -7,14 +7,23 @@ import { getContainerName, getContainerStatusText } from '../containerUtils';
 
 interface ContainerRowProps {
   container: ContainerSummary;
+  netRate?: number | null;
+  busyAction?: ContainerAction | null;
   onOpen: () => void;
   onAction: (action: ContainerAction, container: ContainerSummary) => void;
 }
 
-export function ContainerRow({ container, onOpen, onAction }: ContainerRowProps) {
+export function ContainerRow({
+  container,
+  netRate,
+  busyAction,
+  onOpen,
+  onAction,
+}: ContainerRowProps) {
   const state = container.State.toLowerCase();
   const running = state === 'running';
   const paused = state === 'paused';
+  const busy = busyAction != null;
 
   return (
     <tr>
@@ -56,25 +65,39 @@ export function ContainerRow({ container, onOpen, onAction }: ContainerRowProps)
       <td className="cell-dim nowrap" title="Writable layer size">
         {container.SizeRw != null ? formatBytes(container.SizeRw) : '—'}
       </td>
+      <td className="cell-dim nowrap" title="Network throughput (rx+tx), measured between refreshes">
+        {netRate != null && netRate > 0 ? `${formatBytes(netRate)}/s` : '—'}
+      </td>
       <td>
         <div className="cell-actions">
           <IconButton
             icon={running ? 'stop' : 'play'}
             title={running ? 'Stop' : 'Start'}
+            disabled={busy}
+            loading={busyAction === (running ? 'stop' : 'start')}
             onClick={() => onAction(running ? 'stop' : 'start', container)}
           />
           <IconButton
             icon="restart"
             title="Restart"
+            disabled={busy}
+            loading={busyAction === 'restart'}
             onClick={() => onAction('restart', container)}
           />
           {paused ? (
-            <IconButton icon="play" title="Resume" onClick={() => onAction('unpause', container)} />
+            <IconButton
+              icon="play"
+              title="Resume"
+              disabled={busy}
+              loading={busyAction === 'unpause'}
+              onClick={() => onAction('unpause', container)}
+            />
           ) : (
             <IconButton
               icon="pause"
               title="Pause"
-              disabled={!running}
+              disabled={!running || busy}
+              loading={busyAction === 'pause'}
               onClick={() => onAction('pause', container)}
             />
           )}
@@ -83,6 +106,8 @@ export function ContainerRow({ container, onOpen, onAction }: ContainerRowProps)
             icon="trash"
             title="Remove"
             variant="btn--danger"
+            disabled={busy}
+            loading={busyAction === 'remove'}
             onClick={() => onAction('remove', container)}
           />
         </div>
@@ -96,12 +121,14 @@ function IconButton({
   title,
   onClick,
   disabled,
+  loading = false,
   variant = '',
 }: {
   icon: IconName;
   title: string;
   onClick: () => void;
   disabled?: boolean;
+  loading?: boolean;
   variant?: string;
 }) {
   return (
@@ -110,9 +137,9 @@ function IconButton({
       title={title}
       aria-label={title}
       onClick={onClick}
-      disabled={disabled}
+      disabled={disabled || loading}
     >
-      <Icon name={icon} size={16} />
+      {loading ? <span className="spinner spinner--sm" /> : <Icon name={icon} size={16} />}
     </button>
   );
 }

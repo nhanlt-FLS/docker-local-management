@@ -496,6 +496,21 @@ table.data thead th {
   z-index: 1;
   white-space: nowrap;
 }
+table.data thead th.sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.1s ease;
+}
+table.data thead th.sortable:hover {
+  color: var(--text);
+}
+table.data thead th.sortable.is-active {
+  color: var(--accent);
+}
+table.data thead th .sortable__arrow {
+  margin-left: 5px;
+  font-size: 9px;
+}
 table.data tbody td {
   padding: 11px 14px;
   border-bottom: 1px solid var(--border-soft);
@@ -669,6 +684,10 @@ a.tag--link:hover {
   border: 2px solid var(--border);
   border-top-color: var(--accent);
   animation: spin 0.7s linear infinite;
+}
+.spinner--sm {
+  width: 14px;
+  height: 14px;
 }
 @keyframes spin {
   to {

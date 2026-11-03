@@ -193,6 +193,104 @@ def invalidate_df_cache():
 
 
 # --------------------------------------------------------------------------- #
+# Audit log
+# --------------------------------------------------------------------------- #
+# Docker keeps no record of objects once they are deleted, so a prune or a
+# stray remove is unrecoverable and untraceable after the fact. Every mutating
+# call that passes through the proxy is therefore appended to a small JSONL
+# file so destructive actions can be reviewed later (see GET /api/_audit).
+AUDIT_MAX_BYTES = 1_000_000
+
+
+def audit_dir():
+    """Platform state dir holding the audit log (created on first write)."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+            os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "docker-local-management")
+
+
+AUDIT_LOG_PATH = os.environ.get(
+    "AUDIT_LOG") or os.path.join(audit_dir(), "audit.jsonl")
+_audit_lock = threading.Lock()
+
+
+def audit_action(method, docker_path):
+    """Map a mutating Docker call to a (action, target) pair for the log."""
+    parts = [p for p in docker_path.split("/") if p]
+    if not parts:
+        return method.lower(), ""
+    kind = parts[0]
+    singular = kind[:-1] if kind.endswith("s") else kind
+    if len(parts) == 2 and parts[1] == "prune":
+        return "%s.prune" % kind, ""
+    if len(parts) == 2 and parts[1] == "create":
+        verb = "pull" if kind == "images" else "create"
+        return "%s.%s" % (singular, verb), ""
+    if len(parts) >= 2:
+        target = parts[1]
+        if len(parts) >= 3:
+            return "%s.%s" % (singular, parts[2]), target
+        if method == "DELETE":
+            return "%s.remove" % singular, target
+    return method.lower(), "/".join(parts[1:])
+
+
+def _audit_rotate():
+    """Bound the log: once oversized, keep only the newest half of lines."""
+    try:
+        if os.path.getsize(AUDIT_LOG_PATH) <= AUDIT_MAX_BYTES:
+            return
+        with open(AUDIT_LOG_PATH, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+        with open(AUDIT_LOG_PATH, "w", encoding="utf-8") as fh:
+            fh.writelines(lines[len(lines) // 2:])
+    except OSError:
+        pass
+
+
+def audit_append(method, docker_path, status):
+    action, target = audit_action(method, docker_path)
+    entry = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "method": method,
+        "action": action,
+        "target": target,
+        "path": docker_path,
+        "status": status,
+    }
+    with _audit_lock:
+        try:
+            os.makedirs(os.path.dirname(AUDIT_LOG_PATH), exist_ok=True)
+            with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry) + "\n")
+            _audit_rotate()
+        except OSError:
+            pass  # never let logging break a proxied request
+
+
+def audit_read(limit=200):
+    """Return the newest audit entries first, tolerating a missing file."""
+    try:
+        with open(AUDIT_LOG_PATH, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return []
+    entries = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entries.append(json.loads(line))
+        except ValueError:
+            continue
+    return entries[-limit:][::-1]
+
+
+# --------------------------------------------------------------------------- #
 # HTTP request handler
 # --------------------------------------------------------------------------- #
 class Handler(BaseHTTPRequestHandler):
@@ -232,6 +330,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/_health":
             return self._health()
+        if path == "/api/_audit":
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                limit = int(qs.get("limit", ["200"])[0])
+            except ValueError:
+                limit = 200
+            return self._send_json(200, {"entries": audit_read(limit)})
         if path.startswith("/api/"):
             return self._handle_api(method, parsed)
         return self._serve_static(method, path)
@@ -313,14 +418,23 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if stream_kind == "logs":
-                return self._stream_logs(method, docker_path, docker_url, qs, fwd_headers)
-            if stream_kind == "raw":
-                return self._stream_raw(method, docker_url, body, fwd_headers)
-            return self._proxy_simple(method, docker_url, body, fwd_headers)
+                result = self._stream_logs(method, docker_path, docker_url, qs,
+                                           fwd_headers)
+            elif stream_kind == "raw":
+                result = self._stream_raw(method, docker_url, body, fwd_headers)
+            else:
+                result = self._proxy_simple(method, docker_url, body, fwd_headers)
+            if method != "GET":
+                audit_append(method, docker_path, getattr(self, "_last_status", None))
+            return result
         except ConnectionRefusedError:
+            if method != "GET":
+                audit_append(method, docker_path, 503)
             return self._send_json(
                 503, {"message": "Cannot reach the Docker daemon socket."})
         except Exception as exc:  # noqa: BLE001
+            if method != "GET":
+                audit_append(method, docker_path, 500)
             return self._send_json(500, {"message": str(exc)})
 
     @staticmethod
@@ -440,6 +554,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_bytes(status, data, "application/json; charset=utf-8")
 
     def _send_bytes(self, status, data, ctype):
+        self._last_status = status
         self.send_response(status)
         self._cors()
         self.send_header("Content-Type", ctype)
@@ -453,6 +568,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def _begin_chunked(self, status, ctype):
+        self._last_status = status
         self.send_response(status)
         self._cors()
         self.send_header("Content-Type", ctype)

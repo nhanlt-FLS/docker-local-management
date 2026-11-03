@@ -9,6 +9,7 @@ import * as api from '@/lib/api';
 import { copyText } from '@/lib/browser';
 import { formatBytes } from '@/lib/format';
 import { LiveEvents } from './components/LiveEvents';
+import { ActivityLog } from './components/ActivityLog';
 
 export function SystemView({ refreshSignal, setPrimaryAction }: ViewProps) {
   const toast = useToast();
@@ -73,6 +74,8 @@ export function SystemView({ refreshSignal, setPrimaryAction }: ViewProps) {
       </div>
 
       <LiveEvents />
+
+      <ActivityLog />
 
       <div className="panel">
         <div className="panel__head">

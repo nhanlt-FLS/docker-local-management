@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ViewProps } from '@/app/types';
 import { useDialog } from '@/components/ui/dialogContext';
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui/Feedback';
@@ -13,10 +13,17 @@ import { ContainerDetailDrawer } from './components/ContainerDetailDrawer';
 import { ContainerRow } from './components/ContainerRow';
 import { RunContainerDialog } from './components/RunContainerDialog';
 import { performContainerAction, type ContainerAction } from './containerActions';
-import { getContainerName, isContainerActive } from './containerUtils';
+import { getContainerName, getNetworkBytes, isContainerActive } from './containerUtils';
 
 type ContainerBucket = 'all' | 'running' | 'stopped';
 const BUCKETS: ContainerBucket[] = ['all', 'running', 'stopped'];
+
+type SortKey = 'name' | 'image' | 'status' | 'size' | 'net';
+type SortDir = 'asc' | 'desc';
+
+// Columns that read naturally ascending on first click; the rest default to
+// descending so the "most used" container surfaces at the top.
+const ASC_FIRST: SortKey[] = ['name', 'image', 'status'];
 
 export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMutated }: ViewProps) {
   const toast = useToast();
@@ -24,6 +31,12 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
   const [bucket, setBucket] = useState<ContainerBucket>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [runOpen, setRunOpen] = useState(false);
+  const [sortKey, setSortKey] = useState<SortKey>('net');
+  const [sortDir, setSortDir] = useState<SortDir>('desc');
+  // Per-container network throughput (rx+tx bytes/sec) for running containers.
+  const [netRates, setNetRates] = useState<Record<string, number>>({});
+  // In-flight container action per container id, so rows can show a spinner.
+  const [busyActions, setBusyActions] = useState<Record<string, ContainerAction>>({});
 
   const { data, error, loading, reload } = useAsyncData(
     () => api.listContainers(true),
@@ -37,9 +50,63 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
   }, [setPrimaryAction]);
 
   const containers = useMemo(() => data ?? [], [data]);
+
+  // Docker exposes no request counter, so network traffic is the closest proxy
+  // for "most used". Take a one-shot stats sample per running container on a 4s
+  // cadence and derive the rate from the delta between consecutive samples.
+  const containersRef = useRef<ContainerSummary[]>(containers);
+  const prevNetRef = useRef<Record<string, { bytes: number; time: number }>>({});
+  const statsInFlight = useRef(false);
+  useEffect(() => {
+    containersRef.current = containers;
+  }, [containers]);
+
+  const refreshNetRates = useCallback(async () => {
+    if (statsInFlight.current) return;
+    const running = containersRef.current.filter(
+      (container) => container.State.toLowerCase() === 'running',
+    );
+    if (running.length === 0) {
+      prevNetRef.current = {};
+      setNetRates((prev) => (Object.keys(prev).length ? {} : prev));
+      return;
+    }
+    statsInFlight.current = true;
+    try {
+      const samples = await Promise.all(
+        running.map(async (container) => {
+          try {
+            return { id: container.Id, sample: await api.containerStats(container.Id) };
+          } catch {
+            return null; // container stopped or stats unavailable; skip silently
+          }
+        }),
+      );
+      const nextRates: Record<string, number> = {};
+      const nextPrev: Record<string, { bytes: number; time: number }> = {};
+      samples.forEach((entry) => {
+        if (!entry) return;
+        const bytes = getNetworkBytes(entry.sample);
+        const parsed = Date.parse(entry.sample.read || '');
+        const time = Number.isNaN(parsed) ? Date.now() : parsed;
+        const prev = prevNetRef.current[entry.id];
+        if (prev && time > prev.time) {
+          nextRates[entry.id] = Math.max(0, (bytes - prev.bytes) / ((time - prev.time) / 1000));
+        }
+        nextPrev[entry.id] = { bytes, time };
+      });
+      prevNetRef.current = nextPrev;
+      setNetRates(nextRates);
+    } finally {
+      statsInFlight.current = false;
+    }
+  }, []);
+
+  useInterval(() => void refreshNetRates(), 4000);
+
   const rows = useMemo(() => {
     const search = filter.toLowerCase();
-    return containers.filter((container) => {
+    const filtered = containers.filter((container) => {
       const active = isContainerActive(container);
       if (bucket === 'running' && !active) return false;
       if (bucket === 'stopped' && active) return false;
@@ -57,17 +124,52 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
         .toLowerCase();
       return searchableText.includes(search);
     });
-  }, [containers, bucket, filter]);
+
+    const dir = sortDir === 'asc' ? 1 : -1;
+    const sortValue = (container: ContainerSummary): string | number => {
+      switch (sortKey) {
+        case 'name':
+          return getContainerName(container).toLowerCase();
+        case 'image':
+          return container.Image.toLowerCase();
+        case 'status':
+          return String(container.State).toLowerCase();
+        case 'size':
+          return container.SizeRw ?? -1;
+        case 'net':
+          // Unknown (not yet measured / stopped) sorts below any real traffic.
+          return netRates[container.Id] ?? -1;
+      }
+    };
+    return [...filtered].sort((a, b) => {
+      const va = sortValue(a);
+      const vb = sortValue(b);
+      if (typeof va === 'string' && typeof vb === 'string') return va.localeCompare(vb) * dir;
+      const na = va as number;
+      const nb = vb as number;
+      if (na === nb) return 0;
+      return (na > nb ? 1 : -1) * dir;
+    });
+  }, [containers, bucket, filter, sortKey, sortDir, netRates]);
 
   const handleAction = async (action: ContainerAction, container: ContainerSummary) => {
-    const changed = await performContainerAction(
-      action,
-      { Id: container.Id, name: getContainerName(container) },
-      { toast, confirm },
-    );
-    if (changed) {
-      void reload(true);
-      onMutated?.();
+    setBusyActions((prev) => ({ ...prev, [container.Id]: action }));
+    try {
+      const changed = await performContainerAction(
+        action,
+        { Id: container.Id, name: getContainerName(container) },
+        { toast, confirm },
+      );
+      if (changed) {
+        void reload(true);
+        onMutated?.();
+      }
+    } finally {
+      setBusyActions((prev) => {
+        const next = { ...prev };
+        delete next[container.Id];
+        return next;
+      });
     }
   };
 
@@ -97,6 +199,15 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
   };
 
   const runningCount = containers.filter((container) => container.State === 'running').length;
+
+  const toggleSort = (key: SortKey) => {
+    if (key === sortKey) {
+      setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortKey(key);
+      setSortDir(ASC_FIRST.includes(key) ? 'asc' : 'desc');
+    }
+  };
 
   return (
     <>
@@ -153,11 +264,42 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
             <table className="data">
               <thead>
                 <tr>
-                  <th style={{ width: '26%' }}>Name</th>
-                  <th style={{ width: '20%' }}>Image</th>
-                  <th style={{ width: '14%' }}>Status</th>
-                  <th style={{ width: '16%' }}>Ports</th>
-                  <th style={{ width: '9%' }}>Size</th>
+                  <SortHeader
+                    label="Name"
+                    width="22%"
+                    active={sortKey === 'name'}
+                    dir={sortDir}
+                    onClick={() => toggleSort('name')}
+                  />
+                  <SortHeader
+                    label="Image"
+                    width="17%"
+                    active={sortKey === 'image'}
+                    dir={sortDir}
+                    onClick={() => toggleSort('image')}
+                  />
+                  <SortHeader
+                    label="Status"
+                    width="12%"
+                    active={sortKey === 'status'}
+                    dir={sortDir}
+                    onClick={() => toggleSort('status')}
+                  />
+                  <th style={{ width: '14%' }}>Ports</th>
+                  <SortHeader
+                    label="Size"
+                    width="9%"
+                    active={sortKey === 'size'}
+                    dir={sortDir}
+                    onClick={() => toggleSort('size')}
+                  />
+                  <SortHeader
+                    label="Net"
+                    width="11%"
+                    active={sortKey === 'net'}
+                    dir={sortDir}
+                    onClick={() => toggleSort('net')}
+                  />
                   <th className="right" style={{ width: '15%' }}>
                     Actions
                   </th>
@@ -168,6 +310,8 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
                   <ContainerRow
                     key={container.Id}
                     container={container}
+                    netRate={netRates[container.Id] ?? null}
+                    busyAction={busyActions[container.Id] ?? null}
                     onOpen={() => setSelectedId(container.Id)}
                     onAction={handleAction}
                   />
@@ -187,5 +331,33 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
       )}
       {runOpen && <RunContainerDialog onClose={() => setRunOpen(false)} onDone={handleMutated} />}
     </>
+  );
+}
+
+function SortHeader({
+  label,
+  width,
+  active,
+  dir,
+  onClick,
+}: {
+  label: string;
+  width: string;
+  active: boolean;
+  dir: SortDir;
+  onClick: () => void;
+}) {
+  return (
+    <th
+      className={`sortable${active ? ' is-active' : ''}`}
+      style={{ width }}
+      onClick={onClick}
+      title={`Sort by ${label}`}
+    >
+      {label}
+      <span className="sortable__arrow" aria-hidden="true">
+        {active ? (dir === 'asc' ? '▲' : '▼') : ''}
+      </span>
+    </th>
   );
 }

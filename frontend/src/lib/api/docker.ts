@@ -19,6 +19,19 @@ import type {
 
 export const health = () =>
   request<{ ok: boolean; ping?: string; error?: string }>('GET', '/_health');
+
+// One line per mutating Docker call recorded by server.py's audit log, so
+// destructive actions (remove / prune) can be reviewed after the fact.
+export interface AuditEntry {
+  ts: string;
+  method: string;
+  action: string;
+  target: string;
+  path: string;
+  status: number | null;
+}
+export const auditLog = (limit = 200, signal?: AbortSignal) =>
+  request<{ entries: AuditEntry[] }>('GET', '/_audit', { query: { limit }, signal });
 export const version = () => request<VersionResponse>('GET', '/version');
 export const info = () => request<InfoResponse>('GET', '/info');
 export const diskUsage = () => request<DiskUsage>('GET', '/system/df');
@@ -106,6 +119,12 @@ export const streamStats = (
   id: string,
   { onJson, signal }: { onJson: (sample: StatsSample) => void; signal?: AbortSignal },
 ) => streamJsonLines<StatsSample>(`/containers/${id}/stats`, { stream: 1 }, onJson, signal);
+
+// One-shot stats sample (stream=0): the server proxies this as a plain request
+// and Docker returns a single JSON object. Used to derive per-container network
+// throughput for the list's sortable "Net" column without holding open streams.
+export const containerStats = (id: string, signal?: AbortSignal) =>
+  request<StatsSample>('GET', `/containers/${id}/stats`, { query: { stream: 0 }, signal });
 
 export const streamEvents = ({
   onJson,

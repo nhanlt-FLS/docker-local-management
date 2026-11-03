@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useState } from 'react';
 import { useDialog } from '@/components/ui/dialogContext';
 import { Drawer, type DrawerTab } from '@/components/ui/Drawer';
 import { ErrorState, LoadingState } from '@/components/ui/Feedback';
@@ -22,6 +22,7 @@ interface ContainerDetailDrawerProps {
 export function ContainerDetailDrawer({ id, onClose, onChanged }: ContainerDetailDrawerProps) {
   const toast = useToast();
   const { confirm } = useDialog();
+  const [busy, setBusy] = useState<ContainerAction | null>(null);
   const loadDetail = useCallback(() => api.inspectContainer(id), [id]);
   const { data: detail, error, reload } = useAsyncData(loadDetail, id);
 
@@ -58,16 +59,21 @@ export function ContainerDetailDrawer({ id, onClose, onChanged }: ContainerDetai
   const running = status === 'running';
 
   const handleAction = async (action: ContainerAction) => {
-    const changed = await performContainerAction(
-      action,
-      { Id: detail.Id, name },
-      { toast, confirm },
-    );
-    if (!changed) return;
+    setBusy(action);
+    try {
+      const changed = await performContainerAction(
+        action,
+        { Id: detail.Id, name },
+        { toast, confirm },
+      );
+      if (!changed) return;
 
-    void reload(true);
-    onChanged?.();
-    if (action === 'remove') onClose();
+      void reload(true);
+      onChanged?.();
+      if (action === 'remove') onClose();
+    } finally {
+      setBusy(null);
+    }
   };
 
   const tabs: DrawerTab[] = [
@@ -83,16 +89,40 @@ export function ContainerDetailDrawer({ id, onClose, onChanged }: ContainerDetai
       subtitle={`${shortenId(detail.Id)} · ${status}`}
       actions={
         <>
-          <button className="btn btn--sm" onClick={() => handleAction(running ? 'stop' : 'start')}>
-            <Icon name={running ? 'stop' : 'play'} size={15} />
+          <button
+            className="btn btn--sm"
+            disabled={busy !== null}
+            onClick={() => handleAction(running ? 'stop' : 'start')}
+          >
+            {busy === (running ? 'stop' : 'start') ? (
+              <span className="spinner spinner--sm" />
+            ) : (
+              <Icon name={running ? 'stop' : 'play'} size={15} />
+            )}
             <span>{running ? 'Stop' : 'Start'}</span>
           </button>
-          <button className="btn btn--sm" onClick={() => handleAction('restart')}>
-            <Icon name="restart" size={15} />
+          <button
+            className="btn btn--sm"
+            disabled={busy !== null}
+            onClick={() => handleAction('restart')}
+          >
+            {busy === 'restart' ? (
+              <span className="spinner spinner--sm" />
+            ) : (
+              <Icon name="restart" size={15} />
+            )}
             <span>Restart</span>
           </button>
-          <button className="btn btn--sm btn--danger" onClick={() => handleAction('remove')}>
-            <Icon name="trash" size={15} />
+          <button
+            className="btn btn--sm btn--danger"
+            disabled={busy !== null}
+            onClick={() => handleAction('remove')}
+          >
+            {busy === 'remove' ? (
+              <span className="spinner spinner--sm" />
+            ) : (
+              <Icon name="trash" size={15} />
+            )}
             <span>Remove</span>
           </button>
         </>
