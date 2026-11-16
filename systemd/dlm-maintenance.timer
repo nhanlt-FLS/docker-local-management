@@ -1,0 +1,14 @@
+[Unit]
+Description=Daily sweep: WordPress Apache header limits + localhost cookie prune
+
+[Timer]
+# 10 minutes after the user manager starts (i.e. after login), and every night at
+# 04:00 — late enough that Firefox is normally closed, so the cookie prune runs.
+OnStartupSec=10min
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=5min
+Persistent=true
+Unit=dlm-maintenance.service
+
+[Install]
+WantedBy=timers.target

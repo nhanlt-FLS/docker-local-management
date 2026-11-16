@@ -1,0 +1,12 @@
+[Unit]
+Description=Local WordPress maintenance sweep (Apache header limits + localhost cookies)
+After=docker.service docker.socket
+Wants=docker.socket
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/nathannhanle/docker_local_management
+ExecStart=/usr/bin/python3 /home/nathannhanle/docker_local_management/systemd/dlm-sweep.py all
+# Non-fatal: a stopped Docker engine or a locked cookie store must never mark the
+# unit failed and stop the timer from firing again tomorrow.
+SuccessExitStatus=0
