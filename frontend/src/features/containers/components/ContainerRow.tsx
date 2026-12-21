@@ -8,6 +8,7 @@ import { getContainerName, getContainerStatusText } from '../containerUtils';
 interface ContainerRowProps {
   container: ContainerSummary;
   netRate?: number | null;
+  sizeBytes?: number | null;
   busyAction?: ContainerAction | null;
   onOpen: () => void;
   onAction: (action: ContainerAction, container: ContainerSummary) => void;
@@ -16,6 +17,7 @@ interface ContainerRowProps {
 export function ContainerRow({
   container,
   netRate,
+  sizeBytes,
   busyAction,
   onOpen,
   onAction,
@@ -24,6 +26,7 @@ export function ContainerRow({
   const running = state === 'running';
   const paused = state === 'paused';
   const busy = busyAction != null;
+  const size = sizeBytes ?? container.SizeRw;
 
   return (
     <tr>
@@ -63,9 +66,12 @@ export function ContainerRow({
         <Ports ports={container.Ports} linkable={running} />
       </td>
       <td className="cell-dim nowrap" title="Writable layer size">
-        {container.SizeRw != null ? formatBytes(container.SizeRw) : '—'}
+        {size != null ? formatBytes(size) : '—'}
       </td>
-      <td className="cell-dim nowrap" title="Network throughput (rx+tx), measured between refreshes">
+      <td
+        className="cell-dim nowrap"
+        title="Network throughput (rx+tx), measured between refreshes"
+      >
         {netRate != null && netRate > 0 ? `${formatBytes(netRate)}/s` : '—'}
       </td>
       <td>
