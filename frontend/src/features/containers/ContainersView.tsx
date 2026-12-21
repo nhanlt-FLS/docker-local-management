@@ -39,10 +39,27 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
   const [busyActions, setBusyActions] = useState<Record<string, ContainerAction>>({});
 
   const { data, error, loading, reload } = useAsyncData(
-    () => api.listContainers(true),
+    () => api.listContainers(true, false),
     refreshSignal,
   );
   useInterval(() => void reload(true), 4000);
+
+  // Writable-layer sizes require `size=1`, which makes the daemon stat every
+  // container rootfs (roughly 2.6x slower than a plain list), so they are
+  // fetched on a slower cadence and merged into the fast-polled list by id.
+  const { data: sizedData, reload: reloadSizes } = useAsyncData(
+    () => api.listContainers(true, true),
+    refreshSignal,
+  );
+  useInterval(() => void reloadSizes(true), 20000);
+
+  const sizeById = useMemo(() => {
+    const sizes: Record<string, number> = {};
+    for (const container of sizedData ?? []) {
+      if (container.SizeRw != null) sizes[container.Id] = container.SizeRw;
+    }
+    return sizes;
+  }, [sizedData]);
 
   useEffect(() => {
     setPrimaryAction({ label: 'Run container', icon: 'plus', onClick: () => setRunOpen(true) });
@@ -52,7 +69,7 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
   const containers = useMemo(() => data ?? [], [data]);
 
   // Docker exposes no request counter, so network traffic is the closest proxy
-  // for "most used". Take a one-shot stats sample per running container on a 4s
+  // for "most used". Take a one-shot stats sample per running container on a 7s
   // cadence and derive the rate from the delta between consecutive samples.
   const containersRef = useRef<ContainerSummary[]>(containers);
   const prevNetRef = useRef<Record<string, { bytes: number; time: number }>>({});
@@ -102,7 +119,7 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
     }
   }, []);
 
-  useInterval(() => void refreshNetRates(), 4000);
+  useInterval(() => void refreshNetRates(), 7000);
 
   const rows = useMemo(() => {
     const search = filter.toLowerCase();
@@ -135,7 +152,7 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
         case 'status':
           return String(container.State).toLowerCase();
         case 'size':
-          return container.SizeRw ?? -1;
+          return sizeById[container.Id] ?? container.SizeRw ?? -1;
         case 'net':
           // Unknown (not yet measured / stopped) sorts below any real traffic.
           return netRates[container.Id] ?? -1;
@@ -150,7 +167,7 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
       if (na === nb) return 0;
       return (na > nb ? 1 : -1) * dir;
     });
-  }, [containers, bucket, filter, sortKey, sortDir, netRates]);
+  }, [containers, bucket, filter, sortKey, sortDir, netRates, sizeById]);
 
   const handleAction = async (action: ContainerAction, container: ContainerSummary) => {
     setBusyActions((prev) => ({ ...prev, [container.Id]: action }));
@@ -162,6 +179,7 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
       );
       if (changed) {
         void reload(true);
+        void reloadSizes(true);
         onMutated?.();
       }
     } finally {
@@ -175,6 +193,7 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
 
   const handleMutated = () => {
     void reload(true);
+    void reloadSizes(true);
     onMutated?.();
   };
 
@@ -311,6 +330,7 @@ export function ContainersView({ filter, refreshSignal, setPrimaryAction, onMuta
                     key={container.Id}
                     container={container}
                     netRate={netRates[container.Id] ?? null}
+                    sizeBytes={sizeById[container.Id] ?? null}
                     busyAction={busyActions[container.Id] ?? null}
                     onOpen={() => setSelectedId(container.Id)}
                     onAction={handleAction}

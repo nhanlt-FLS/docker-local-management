@@ -32,19 +32,24 @@ export function App() {
   const [primaryAction, setPrimaryAction] = useState<PrimaryAction | null>(null);
 
   const loadCounts = useCallback(async (): Promise<ResourceCounts> => {
-    const [info, images, volumes, networks] = await Promise.all([
+    // /info already reports the image count, so listing every image on each
+    // 7s poll is wasted work; only fall back to listImages when the daemon
+    // does not provide it (or reports the -1 "unknown" sentinel).
+    const [info, volumes, networks] = await Promise.all([
       api.info().catch(() => null),
-      api.listImages().catch(() => []),
       api
         .listVolumes()
         .then((response) => response.Volumes || [])
         .catch(() => []),
       api.listNetworks().catch(() => []),
     ]);
+    const reportedImages = info?.Images;
+    const needsImageList = typeof reportedImages !== 'number' || reportedImages < 0;
+    const images = needsImageList ? await api.listImages().catch(() => []) : [];
 
     return {
       containers: info?.Containers ?? 0,
-      images: info?.Images ?? images.length,
+      images: needsImageList ? images.length : (reportedImages as number),
       volumes: volumes.length,
       networks: networks.length,
     };
